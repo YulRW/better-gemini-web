@@ -1,8 +1,9 @@
 (() => {
   "use strict";
 
-  const HOST_ID = "gemini-enhancer-toc-host";
-  const STORAGE_KEY_COLLAPSED = "gemini_enhancer_toc_collapsed";
+  const HOST_ID = "better-gemini-web-toc-host";
+  const STORAGE_KEY_COLLAPSED = "better_gemini_web_toc_collapsed";
+  const MAX_VISIBLE_ATTACHMENTS = 4;
 
   // 兼容 Gemini 的用户提问节点选择器（按优先级降级）
   const QUERY_SELECTORS = [
@@ -11,12 +12,28 @@
     ".user-query-container",
   ];
 
+  // Gemini 文件/附件预览节点选择器
+  const FILE_PREVIEW_SELECTORS = [
+    "user-query-file-preview",
+    "uploader-file-preview",
+    '[data-test-id="file-preview"]',
+    '[data-test-id="uploaded-file"]',
+    '[data-test-id*="file-chip"]',
+    ".file-preview-container",
+    ".new-file-preview-file",
+    ".file-preview",
+    ".file-chip",
+  ];
+
+  const FILE_PREVIEW_SELECTOR_STR = FILE_PREVIEW_SELECTORS.join(", ");
+
   let queryElements = [];
   let activeIndex = -1;
   let lastSignature = "";
   let boundScrollEl = null;
   let scrollRafId = null;
   let syncTimer = null;
+  let syncPending = false;
   let isCollapsed = localStorage.getItem(STORAGE_KEY_COLLAPSED) === "true";
 
   if (document.getElementById(HOST_ID)) return;
@@ -212,12 +229,89 @@
         color: var(--accent);
       }
 
+      .item-body {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
       .item-text {
         display: -webkit-box;
         -webkit-line-clamp: 2;
         -webkit-box-orient: vertical;
         overflow: hidden;
         word-break: break-word;
+      }
+
+      .item-text.muted {
+        color: var(--text-muted);
+        font-size: 11.5px;
+      }
+
+      .item-attachments {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .thumb-img {
+        width: 28px;
+        height: 28px;
+        object-fit: cover;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        background: var(--bg-hover);
+        flex-shrink: 0;
+        display: block;
+      }
+
+      .thumb-file {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        max-width: 100%;
+        height: 24px;
+        padding: 0 6px 0 4px;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        background: var(--bg-hover);
+        color: var(--text);
+        font-size: 11px;
+        line-height: 1;
+      }
+
+      .thumb-file-ext {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 2px 4px;
+        border-radius: 3px;
+        background: var(--bg-active);
+        color: var(--accent);
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        flex-shrink: 0;
+      }
+
+      .thumb-file-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 118px;
+      }
+
+      .thumb-more {
+        font-size: 10px;
+        color: var(--text-muted);
+        background: var(--bg-hover);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 2px 5px;
+        line-height: 1.2;
       }
 
       .footer {
@@ -306,19 +400,206 @@
     return [];
   }
 
-  function extractQueryText(el) {
-    const target =
-      el.querySelector(
-        '.query-text, .query-text-line, [data-test-id="query-text"]',
-      ) || el;
-    const clone = target.cloneNode(true);
-    clone
-      .querySelectorAll(
-        '.cdk-visually-hidden, [aria-hidden="true"], button, mat-icon, img',
+  function normalizeText(raw) {
+    return (raw || "")
+      .replace(/\u200B/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function readCleanText(node, removeSelector) {
+    const clone = node.cloneNode(true);
+    if (removeSelector) {
+      clone.querySelectorAll(removeSelector).forEach((n) => n.remove());
+    }
+    return normalizeText(clone.textContent);
+  }
+
+  function isUploadedImage(img) {
+    const src = img.currentSrc || img.getAttribute("src") || "";
+    if (!src || src.startsWith("data:image/svg")) return false;
+
+    // 排除用户头像与装饰性图标
+    if (
+      img.closest(
+        '[class*="avatar"], [data-test-id*="avatar"], bard-avatar, user-avatar',
       )
-      .forEach((node) => node.remove());
-    const text = (clone.textContent || "").replace(/\s+/g, " ").trim();
-    return text || "[图片 / 文件提问]";
+    ) {
+      return false;
+    }
+    if (/googleusercontent\.com\/a\//i.test(src)) return false;
+
+    const inPreview = Boolean(
+      img.closest(
+        `${FILE_PREVIEW_SELECTOR_STR}, [class*="image"], [class*="attachment"], [data-test-id*="image"]`,
+      ),
+    );
+    const alt = img.getAttribute("alt") || "";
+    if (!inPreview && /avatar|profile|头像/i.test(alt)) return false;
+
+    const rect = img.getBoundingClientRect();
+    if (
+      !inPreview &&
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.width <= 20 &&
+      rect.height <= 20
+    ) {
+      return false;
+    }
+
+    return true;
+  }
+
+  function extractImages(el) {
+    const seen = new Set();
+    const images = [];
+
+    el.querySelectorAll("img").forEach((img) => {
+      if (!isUploadedImage(img)) return;
+      const src = img.currentSrc || img.getAttribute("src") || "";
+      if (!src || seen.has(src)) return;
+      seen.add(src);
+      images.push({
+        src,
+        alt: normalizeText(img.getAttribute("alt")) || "图片",
+      });
+    });
+
+    return images;
+  }
+
+  function inferFileExt(filename) {
+    const match = filename.match(/\.([a-zA-Z0-9]{1,5})$/);
+    if (match) return match[1].toUpperCase().slice(0, 4);
+    return "FILE";
+  }
+
+  function extractFiles(el) {
+    const rawNodes = Array.from(el.querySelectorAll(FILE_PREVIEW_SELECTOR_STR));
+    if (!rawNodes.length) return [];
+
+    // 仅保留最内层文件卡片，避免父子选择器重复计数
+    const leafNodes = rawNodes.filter(
+      (node) =>
+        !rawNodes.some((other) => other !== node && node.contains(other)),
+    );
+
+    const files = [];
+    leafNodes.forEach((node) => {
+      // 如果该预览卡片内包含已识别的上传图片，则归类为图片缩略图而非文件卡片
+      const hasUploadedImg = Array.from(node.querySelectorAll("img")).some(
+        isUploadedImage,
+      );
+      if (hasUploadedImg) return;
+
+      const nameEl = node.querySelector(
+        '[class*="file-name"], [class*="filename"], [data-test-id*="file-name"], [class*="title"], [title]',
+      );
+      let name =
+        normalizeText(nameEl?.getAttribute("title")) ||
+        normalizeText(nameEl?.textContent) ||
+        normalizeText(node.getAttribute("title")) ||
+        normalizeText(node.getAttribute("aria-label")) ||
+        readCleanText(
+          node,
+          ".cdk-visually-hidden, mat-icon, svg, button, script, style",
+        );
+
+      // 去除常见的辅助前缀（如“移除文件 ”/“预览 ”）
+      name = name.replace(/^(移除|删除|预览|打开|Remove|Preview)\s*/i, "");
+      if (!name) name = "附件文件";
+
+      files.push({
+        name,
+        ext: inferFileExt(name),
+      });
+    });
+
+    return files;
+  }
+
+  function extractPromptText(el) {
+    // 1. 优先汇总所有 .query-text-line（修复首行为空或仅匹配第一行导致的空文本 Bug）
+    const lineNodes = Array.from(el.querySelectorAll(".query-text-line"));
+    if (lineNodes.length > 0) {
+      const joined = lineNodes
+        .map((n) =>
+          readCleanText(
+            n,
+            ".cdk-visually-hidden, mat-icon, svg, script, style",
+          ),
+        )
+        .filter(Boolean)
+        .join(" ");
+      if (joined) return joined;
+    }
+
+    // 2. 次优汇总所有 .query-text 容器
+    const textContainers = Array.from(
+      el.querySelectorAll(
+        '.query-text, [data-test-id="query-text"], .query-text-container',
+      ),
+    );
+    if (textContainers.length > 0) {
+      const joined = textContainers
+        .map((n) =>
+          readCleanText(
+            n,
+            ".cdk-visually-hidden, mat-icon, svg, script, style, button",
+          ),
+        )
+        .filter(Boolean)
+        .join(" ");
+      if (joined) return joined;
+    }
+
+    // 3. 回退到整个 user-query 节点，剥离按钮、图标与附件卡片后读取文本
+    const fallbackStrip = [
+      ".cdk-visually-hidden",
+      ".sr-only",
+      "mat-icon",
+      "svg",
+      "img",
+      "video",
+      "audio",
+      "canvas",
+      "script",
+      "style",
+      "button",
+      '[role="button"]',
+      '[role="tooltip"]',
+      FILE_PREVIEW_SELECTOR_STR,
+    ].join(", ");
+
+    let fallbackText = readCleanText(el, fallbackStrip);
+    fallbackText = fallbackText.replace(/^(你说|You said)\s*[:：]?\s*/i, "");
+    if (fallbackText) return fallbackText;
+
+    // 4. 最终兜底：防止提问文本被包在特殊按钮或折叠容器中时被误清空
+    const looseText = readCleanText(
+      el,
+      `.cdk-visually-hidden, .sr-only, mat-icon, svg, script, style, ${FILE_PREVIEW_SELECTOR_STR}`,
+    ).replace(/^(你说|You said)\s*[:：]?\s*/i, "");
+
+    return looseText;
+  }
+
+  function extractQueryData(el) {
+    const images = extractImages(el);
+    const files = extractFiles(el);
+    const text = extractPromptText(el);
+    return { text, images, files };
+  }
+
+  function buildSignature(dataList) {
+    return dataList
+      .map((d) => {
+        const imgKey = d.images.map((i) => i.src.slice(-24)).join(",");
+        const fileKey = d.files.map((f) => f.name).join(",");
+        return `${d.text.slice(0, 40)}#${imgKey}#${fileKey}`;
+      })
+      .join("|");
   }
 
   function findScrollContainer(referenceEl) {
@@ -343,10 +624,11 @@
     const target = queryElements[clamped];
     if (!target) return;
 
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    // 直接无动画跳转
+    target.scrollIntoView({ behavior: "instant", block: "start" });
 
     target.classList.remove("gemini-toc-highlight");
-    void target.offsetWidth; // 强制重绘以重放动画
+    void target.offsetWidth; // 强制重绘以重放高亮边框
     target.classList.add("gemini-toc-highlight");
     setTimeout(() => target.classList.remove("gemini-toc-highlight"), 1200);
 
@@ -402,27 +684,108 @@
     target.addEventListener("scroll", handleScroll, { passive: true });
   }
 
-  function renderTOC() {
+  function createFileChip(file) {
+    const chip = document.createElement("span");
+    chip.className = "thumb-file";
+    chip.title = file.name;
+
+    const extSpan = document.createElement("span");
+    extSpan.className = "thumb-file-ext";
+    extSpan.textContent = file.ext;
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "thumb-file-name";
+    nameSpan.textContent = file.name;
+
+    chip.append(extSpan, nameSpan);
+    return chip;
+  }
+
+  function createImageThumb(image) {
+    const img = document.createElement("img");
+    img.className = "thumb-img";
+    img.src = image.src;
+    img.alt = image.alt;
+    img.title = image.alt;
+    img.loading = "lazy";
+    img.addEventListener("error", () => {
+      img.replaceWith(createFileChip({ name: image.alt, ext: "IMG" }));
+    });
+    return img;
+  }
+
+  function renderTOC(dataList) {
     countBadgeEl.textContent = String(queryElements.length);
     tocListEl.innerHTML = "";
 
     const frag = document.createDocumentFragment();
-    queryElements.forEach((el, idx) => {
-      const text = extractQueryText(el);
+    dataList.forEach((data, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "item";
-      btn.title = text;
+
+      const tooltipParts = [];
+      if (data.text) tooltipParts.push(data.text);
+      if (data.images.length)
+        tooltipParts.push(`[${data.images.length} 张图片]`);
+      if (data.files.length) {
+        tooltipParts.push(
+          `[文件: ${data.files.map((f) => f.name).join(", ")}]`,
+        );
+      }
+      btn.title = tooltipParts.join(" ") || "[空白提问]";
 
       const idxSpan = document.createElement("span");
       idxSpan.className = "item-index";
       idxSpan.textContent = `${idx + 1}.`;
 
-      const textSpan = document.createElement("span");
-      textSpan.className = "item-text";
-      textSpan.textContent = text;
+      const bodyDiv = document.createElement("div");
+      bodyDiv.className = "item-body";
 
-      btn.append(idxSpan, textSpan);
+      const hasAttachments = data.images.length > 0 || data.files.length > 0;
+
+      if (data.text) {
+        const textSpan = document.createElement("span");
+        textSpan.className = "item-text";
+        textSpan.textContent = data.text;
+        bodyDiv.appendChild(textSpan);
+      } else if (!hasAttachments) {
+        const emptySpan = document.createElement("span");
+        emptySpan.className = "item-text muted";
+        emptySpan.textContent = "[未识别内容]";
+        bodyDiv.appendChild(emptySpan);
+      }
+
+      if (hasAttachments) {
+        const attachRow = document.createElement("div");
+        attachRow.className = "item-attachments";
+
+        const allItems = [
+          ...data.images.map((item) => ({ type: "image", item })),
+          ...data.files.map((item) => ({ type: "file", item })),
+        ];
+
+        const visible = allItems.slice(0, MAX_VISIBLE_ATTACHMENTS);
+        visible.forEach((entry) => {
+          attachRow.appendChild(
+            entry.type === "image"
+              ? createImageThumb(entry.item)
+              : createFileChip(entry.item),
+          );
+        });
+
+        const remaining = allItems.length - visible.length;
+        if (remaining > 0) {
+          const moreSpan = document.createElement("span");
+          moreSpan.className = "thumb-more";
+          moreSpan.textContent = `+${remaining}`;
+          attachRow.appendChild(moreSpan);
+        }
+
+        bodyDiv.appendChild(attachRow);
+      }
+
+      btn.append(idxSpan, bodyDiv);
       btn.addEventListener("click", () => jumpToIndex(idx));
       frag.appendChild(btn);
     });
@@ -446,23 +809,32 @@
 
     panelEl.classList.remove("hidden");
 
-    // 用轻量签名比对，避免 Gemini 流式输出回答时频繁重绘目录
-    const signature = nodes
-      .map((el) => extractQueryText(el).slice(0, 32))
-      .join("|");
+    const dataList = nodes.map(extractQueryData);
+    const signature = buildSignature(dataList);
 
     if (signature !== lastSignature) {
       lastSignature = signature;
       queryElements = nodes;
-      renderTOC();
+      renderTOC(dataList);
     }
 
     bindScrollListener(findScrollContainer(nodes[0]));
   }
 
+  // 节流 + 尾触发：既能及时响应新消息，又避免流式输出时持续重置导致目录延迟刷新
   function scheduleSync() {
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(syncConversation, 250);
+    if (syncTimer) {
+      syncPending = true;
+      return;
+    }
+    syncConversation();
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      if (syncPending) {
+        syncPending = false;
+        scheduleSync();
+      }
+    }, 300);
   }
 
   // 按钮事件绑定
@@ -483,13 +855,14 @@
 
   shadow.getElementById("btnTop").addEventListener("click", () => {
     const container = findScrollContainer(queryElements[0]);
-    if (container) container.scrollTo({ top: 0, behavior: "smooth" });
+    if (container) container.scrollTo({ top: 0, behavior: "instant" });
   });
 
   shadow.getElementById("btnBottom").addEventListener("click", () => {
     const container = findScrollContainer(queryElements[0]);
-    if (container)
-      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+    if (container) {
+      container.scrollTo({ top: container.scrollHeight, behavior: "instant" });
+    }
   });
 
   // 键盘快捷键
@@ -507,13 +880,17 @@
     }
   });
 
-  // 监听 SPA 路由切换、新消息加载与主题切换
-  const domObserver = new MutationObserver(scheduleSync);
+  // 监听 SPA 路由切换、新消息加载、文本填充、图片加载与主题切换
+  const domObserver = new MutationObserver((mutations) => {
+    if (mutations.every((m) => host.contains(m.target))) return;
+    scheduleSync();
+  });
   domObserver.observe(document.body, {
     childList: true,
     subtree: true,
+    characterData: true,
     attributes: true,
-    attributeFilter: ["class"],
+    attributeFilter: ["class", "src"],
   });
 
   let lastUrl = location.href;
