@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini 体验增强助手",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "增强 Gemini 网页端滚动条可见度，并提供可折叠的对话目录快速跳转面板",
   "content_scripts": [
     {

@@ -12,20 +12,36 @@
     ".user-query-container",
   ];
 
-  // Gemini 文件/附件预览节点选择器
-  const FILE_PREVIEW_SELECTORS = [
-    "user-query-file-preview",
+  // 单个上传文件卡片选择器
+  const FILE_ITEM_SELECTORS = [
+    "new-file-preview-file",
     "uploader-file-preview",
-    '[data-test-id="file-preview"]',
     '[data-test-id="uploaded-file"]',
+    '[data-test-id="file-preview"]',
     '[data-test-id*="file-chip"]',
-    ".file-preview-container",
     ".new-file-preview-file",
-    ".file-preview",
+    ".file-preview-chip",
     ".file-chip",
+    ".file-preview",
   ];
 
-  const FILE_PREVIEW_SELECTOR_STR = FILE_PREVIEW_SELECTORS.join(", ");
+  // 外层附件占位容器（无附件时可能为空渲染）
+  const FILE_CONTAINER_SELECTORS = [
+    "user-query-file-carousel",
+    "user-query-file-preview",
+    ".file-preview-container",
+    ".query-attachments",
+  ];
+
+  const FILE_ITEM_SELECTOR_STR = FILE_ITEM_SELECTORS.join(", ");
+  const FILE_CONTAINER_SELECTOR_STR = FILE_CONTAINER_SELECTORS.join(", ");
+  const ALL_FILE_SELECTOR_STR = [
+    ...FILE_ITEM_SELECTORS,
+    ...FILE_CONTAINER_SELECTORS,
+  ].join(", ");
+
+  const NOISE_LABELS =
+    /^(编辑|复制|删除|移除|展开|收起|更多|关闭|Edit|Copy|Delete|Remove|Show more|Show less|More|Close)$/i;
 
   let queryElements = [];
   let activeIndex = -1;
@@ -407,6 +423,20 @@
       .trim();
   }
 
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      Number(style.opacity) === 0
+    ) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 4 && rect.height > 4;
+  }
+
   function readCleanText(node, removeSelector) {
     const clone = node.cloneNode(true);
     if (removeSelector) {
@@ -415,36 +445,43 @@
     return normalizeText(clone.textContent);
   }
 
+  function collectTextLines(root) {
+    const lines = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let curr;
+    while ((curr = walker.nextNode())) {
+      const text = normalizeText(curr.nodeValue);
+      if (text) lines.push(text);
+    }
+    return lines;
+  }
+
   function isUploadedImage(img) {
+    if (!isElementVisible(img)) return false;
+
     const src = img.currentSrc || img.getAttribute("src") || "";
     if (!src || src.startsWith("data:image/svg")) return false;
 
-    // 排除用户头像与装饰性图标
+    // 排除正文文本区、用户头像与装饰性图标
     if (
       img.closest(
-        '[class*="avatar"], [data-test-id*="avatar"], bard-avatar, user-avatar',
+        '.query-text, .query-text-line, [class*="avatar"], [data-test-id*="avatar"], bard-avatar, user-avatar',
       )
     ) {
       return false;
     }
-    if (/googleusercontent\.com\/a\//i.test(src)) return false;
+    if (/googleusercontent\.com\/(a-?|ogw)\//i.test(src)) return false;
 
     const inPreview = Boolean(
       img.closest(
-        `${FILE_PREVIEW_SELECTOR_STR}, [class*="image"], [class*="attachment"], [data-test-id*="image"]`,
+        `${ALL_FILE_SELECTOR_STR}, [class*="image-preview"], [class*="attachment"], [data-test-id*="uploaded-img"]`,
       ),
     );
     const alt = img.getAttribute("alt") || "";
-    if (!inPreview && /avatar|profile|头像/i.test(alt)) return false;
+    if (!inPreview && /avatar|profile|头像|个人资料/i.test(alt)) return false;
 
     const rect = img.getBoundingClientRect();
-    if (
-      !inPreview &&
-      rect.width > 0 &&
-      rect.height > 0 &&
-      rect.width <= 20 &&
-      rect.height <= 20
-    ) {
+    if (!inPreview && rect.width <= 36 && rect.height <= 36) {
       return false;
     }
 
@@ -475,52 +512,113 @@
     return "FILE";
   }
 
-  function extractFiles(el) {
-    const rawNodes = Array.from(el.querySelectorAll(FILE_PREVIEW_SELECTOR_STR));
-    if (!rawNodes.length) return [];
-
-    // 仅保留最内层文件卡片，避免父子选择器重复计数
-    const leafNodes = rawNodes.filter(
-      (node) =>
-        !rawNodes.some((other) => other !== node && node.contains(other)),
+  function extractFileMeta(node) {
+    const nameEl = node.querySelector(
+      '[class*="file-name"], [class*="filename"], [data-test-id*="file-name"], [class*="file-title"], .new-file-name',
     );
+    let name =
+      normalizeText(nameEl?.getAttribute("title")) ||
+      normalizeText(nameEl?.textContent);
 
+    let lines = [];
+    if (!name) {
+      const cleanClone = node.cloneNode(true);
+      cleanClone
+        .querySelectorAll(
+          '.cdk-visually-hidden, .sr-only, [aria-hidden="true"], mat-icon, svg, script, style',
+        )
+        .forEach((n) => n.remove());
+
+      lines = collectTextLines(cleanClone).filter(
+        (line) => !NOISE_LABELS.test(line),
+      );
+      name = lines[0] || "";
+    }
+
+    name = name.replace(/^(移除|删除|预览|打开|Remove|Preview)\s*/i, "").trim();
+    // 严格要求必须有真实文件名，避免空容器被误判为文件附件
+    if (!name || NOISE_LABELS.test(name)) return null;
+
+    let ext = inferFileExt(name);
+    if (ext === "FILE") {
+      const typeEl = node.querySelector(
+        '[class*="file-type"], [class*="filetype"], [class*="mime"], [class*="subtitle"]',
+      );
+      const typeCandidate =
+        normalizeText(typeEl?.textContent) || lines[1] || "";
+      if (typeCandidate && /^[a-zA-Z0-9]{1,6}$/.test(typeCandidate)) {
+        ext = typeCandidate.toUpperCase().slice(0, 4);
+      }
+    }
+
+    return { name, ext };
+  }
+
+  function extractFiles(el) {
     const files = [];
-    leafNodes.forEach((node) => {
-      // 如果该预览卡片内包含已识别的上传图片，则归类为图片缩略图而非文件卡片
+    const seenKeys = new Set();
+
+    const pushIfValid = (node) => {
+      if (!isElementVisible(node)) return;
+      // 包含已识别上传图片的预览卡归类为图片缩略图
       const hasUploadedImg = Array.from(node.querySelectorAll("img")).some(
         isUploadedImage,
       );
       if (hasUploadedImg) return;
 
-      const nameEl = node.querySelector(
-        '[class*="file-name"], [class*="filename"], [data-test-id*="file-name"], [class*="title"], [title]',
+      const meta = extractFileMeta(node);
+      if (!meta) return;
+
+      const key = `${meta.ext}:${meta.name}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      files.push(meta);
+    };
+
+    // 1. 优先匹配具体的文件卡片节点
+    const itemNodes = Array.from(el.querySelectorAll(FILE_ITEM_SELECTOR_STR));
+    if (itemNodes.length > 0) {
+      const leafItems = itemNodes.filter(
+        (node) =>
+          !itemNodes.some((other) => other !== node && node.contains(other)),
       );
-      let name =
-        normalizeText(nameEl?.getAttribute("title")) ||
-        normalizeText(nameEl?.textContent) ||
-        normalizeText(node.getAttribute("title")) ||
-        normalizeText(node.getAttribute("aria-label")) ||
-        readCleanText(
-          node,
-          ".cdk-visually-hidden, mat-icon, svg, button, script, style",
-        );
+      leafItems.forEach(pushIfValid);
+      return files;
+    }
 
-      // 去除常见的辅助前缀（如“移除文件 ”/“预览 ”）
-      name = name.replace(/^(移除|删除|预览|打开|Remove|Preview)\s*/i, "");
-      if (!name) name = "附件文件";
+    // 2. 仅当未命中具体卡片且外层容器真实可见并包含文件名时，做兜底提取
+    const containers = Array.from(
+      el.querySelectorAll(FILE_CONTAINER_SELECTOR_STR),
+    ).filter(isElementVisible);
 
-      files.push({
-        name,
-        ext: inferFileExt(name),
-      });
+    const leafContainers = containers.filter(
+      (node) =>
+        !containers.some((other) => other !== node && node.contains(other)),
+    );
+
+    leafContainers.forEach((container) => {
+      const childCards = Array.from(
+        container.querySelectorAll('a, button, [role="button"], li'),
+      ).filter(isElementVisible);
+
+      const leafCards = childCards.filter(
+        (node) =>
+          !childCards.some((other) => other !== node && node.contains(other)),
+      );
+
+      const beforeCount = files.length;
+      leafCards.forEach(pushIfValid);
+
+      if (files.length === beforeCount) {
+        pushIfValid(container);
+      }
     });
 
     return files;
   }
 
   function extractPromptText(el) {
-    // 1. 优先汇总所有 .query-text-line（修复首行为空或仅匹配第一行导致的空文本 Bug）
+    // 1. 优先汇总所有 .query-text-line
     const lineNodes = Array.from(el.querySelectorAll(".query-text-line"));
     if (lineNodes.length > 0) {
       const joined = lineNodes
@@ -554,7 +652,7 @@
       if (joined) return joined;
     }
 
-    // 3. 回退到整个 user-query 节点，剥离按钮、图标与附件卡片后读取文本
+    // 3. 回退到整个 user-query 节点，剥离按钮、图标与附件区域后读取文本
     const fallbackStrip = [
       ".cdk-visually-hidden",
       ".sr-only",
@@ -569,20 +667,18 @@
       "button",
       '[role="button"]',
       '[role="tooltip"]',
-      FILE_PREVIEW_SELECTOR_STR,
+      ALL_FILE_SELECTOR_STR,
     ].join(", ");
 
     let fallbackText = readCleanText(el, fallbackStrip);
     fallbackText = fallbackText.replace(/^(你说|You said)\s*[:：]?\s*/i, "");
     if (fallbackText) return fallbackText;
 
-    // 4. 最终兜底：防止提问文本被包在特殊按钮或折叠容器中时被误清空
-    const looseText = readCleanText(
+    // 4. 最终兜底
+    return readCleanText(
       el,
-      `.cdk-visually-hidden, .sr-only, mat-icon, svg, script, style, ${FILE_PREVIEW_SELECTOR_STR}`,
+      `.cdk-visually-hidden, .sr-only, mat-icon, svg, script, style, ${ALL_FILE_SELECTOR_STR}`,
     ).replace(/^(你说|You said)\s*[:：]?\s*/i, "");
-
-    return looseText;
   }
 
   function extractQueryData(el) {
@@ -596,7 +692,7 @@
     return dataList
       .map((d) => {
         const imgKey = d.images.map((i) => i.src.slice(-24)).join(",");
-        const fileKey = d.files.map((f) => f.name).join(",");
+        const fileKey = d.files.map((f) => `${f.ext}:${f.name}`).join(",");
         return `${d.text.slice(0, 40)}#${imgKey}#${fileKey}`;
       })
       .join("|");
@@ -709,7 +805,7 @@
     img.title = image.alt;
     img.loading = "lazy";
     img.addEventListener("error", () => {
-      img.replaceWith(createFileChip({ name: image.alt, ext: "IMG" }));
+      img.remove();
     });
     return img;
   }
@@ -821,7 +917,7 @@
     bindScrollListener(findScrollContainer(nodes[0]));
   }
 
-  // 节流 + 尾触发：既能及时响应新消息，又避免流式输出时持续重置导致目录延迟刷新
+  // 节流 + 尾触发
   function scheduleSync() {
     if (syncTimer) {
       syncPending = true;
